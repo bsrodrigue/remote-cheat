@@ -1,7 +1,7 @@
 # remote-cheat
 
 Memory scanner/editor for local games. A daemon on the game machine reads and writes game memory
-(`/proc/<pid>/mem`); a terminal client and an Android app drive it over TCP. Protocol: [PROTOCOL.md](PROTOCOL.md).
+(`/proc/<pid>/mem`); a terminal client and an Android app drive it over TCP. Protocol: [PROTOCOL.md](https://github.com/bsrodrigue/remote-cheat/blob/main/PROTOCOL.md).
 
 ```
 remote_cheat/daemon.py   Python stdlib only, threaded TCP server

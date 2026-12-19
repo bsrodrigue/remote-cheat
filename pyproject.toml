@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remote-cheat"
+version = "0.1.0"
+description = "Memory scanner/editor for local Linux games, driven over TCP"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "bsrodrigue", email = "bsrodrigue@gmail.com" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["memory", "scanner", "game", "cheat", "procfs", "linux"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Games/Entertainment",
+    "Topic :: System",
+]
+
+[project.urls]
+Source = "https://github.com/bsrodrigue/remote-cheat"
+Protocol = "https://github.com/bsrodrigue/remote-cheat/blob/main/PROTOCOL.md"
+
+[project.scripts]
+remote-cheat-daemon = "remote_cheat.daemon:main"
+remote-cheat = "remote_cheat.cli:main"
+
+[tool.setuptools]
+packages = ["remote_cheat"]
