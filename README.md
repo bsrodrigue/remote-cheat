@@ -65,6 +65,16 @@ cheat[4242]> scan 100               # health is 100 right now
 cheat[4242]> next 87                # took damage in game, health is 87
 cheat[4242]> list                   # a few addresses left
 cheat[4242]> write 0x55d0c3a1b2c4 9999
+cheat[4242]> freeze 0x55d0c3a1b2c4 9999   # and keep it there
+```
+
+No number on screen, like a health bar? Snapshot everything, then narrow by how it moved:
+
+```
+cheat[4242]> scan ? f32             # unknown value: snapshot all writable memory
+cheat[4242]> next decreased         # took damage
+cheat[4242]> next unchanged         # stood still for a bit
+cheat[4242]> next increased         # healed
 ```
 
 | Command | What it does |
@@ -72,20 +82,22 @@ cheat[4242]> write 0x55d0c3a1b2c4 9999
 | `ps [filter]` | List processes whose name or command line contains `filter` |
 | `attach <pid>` / `detach` | Start or stop working on a process |
 | `regions` | List the writable memory regions that scans read |
-| `scan <value> [type]` | New scan for an exact value. Types: `i8 u8 i16 u16 i32 u32 i64 u64 f32 f64`, default `i32` |
-| `next <value>` | Keep only the matches that now hold `value` |
-| `list [limit] [offset]` | Show matches with their current values |
+| `scan <what> [type]` | New scan. `what`: `100` exact, `10..20` range, `1.5~0.1` value ± tolerance, `?` unknown value. Types: `i8 u8 i16 u16 i32 u32 i64 u64 f32 f64`, default `i32` |
+| `next <what>` | Keep only the matches that pass: same forms as `scan` (except `?`), or `changed`, `unchanged`, `increased`, `decreased` |
+| `list [limit] [offset]` | Show matches: current value, value at the last scan, `*` if frozen |
 | `read <address> <size>` | Hex dump of memory |
 | `write <address> <value> [type]` | Write a value; the type defaults to the last scan's |
+| `freeze <address> <value> [type]` / `unfreeze <address>` / `frozen` | Keep rewriting a value every 50 ms, stop, list |
 | `help`, `quit` | Help for each command, or leave |
 
 **The workflow:** scan for the value you see on screen, change it in the game, run `next` with the new
-value, and repeat until one or two addresses are left. Then write.
+value, and repeat until one or two addresses are left. Then write or freeze. Floats are rarely exactly what
+the game shows: use a range or a tolerance (`scan 99.5..100.5 f32`).
 
 ## Android app
 
-A native Android client (Kotlin, no libraries) with the same features: connect, pick a process, scan, narrow,
-and tap a result to write it. Build and install instructions are in
+A native Android client (Kotlin, no libraries) with the same features, laid out like a chat: type a value
+or tap a filter chip to scan, tap a result to write it, tap its lock to freeze it. Build and install instructions are in
 [mobile/README.md](https://github.com/bsrodrigue/remote-cheat/blob/main/mobile/README.md).
 
 ## Protocol
@@ -104,8 +116,10 @@ every process on the machine.
 
 ## Limits
 
-- Exact-value scans only, aligned to the type size. No "unknown", "increased" or "decreased" scans, and no
-  freezing a value.
+- Scans are aligned to the type size.
+- An unknown-value scan keeps a copy of all the game's writable memory in the daemon, and is refused above half
+  the free RAM. Filters over a big snapshot run in pure Python and can take tens of seconds.
+- Frozen values are rewritten every 50 ms: a game can still read its own value in between.
 - Values held by a game server (online games) or stored encrypted cannot be changed this way.
 - Linux only.
 

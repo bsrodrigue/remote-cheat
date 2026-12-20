@@ -44,8 +44,24 @@ class Client:
         self.sock.close()
 
 
+CMPS = ("changed", "unchanged", "increased", "decreased")
+
+
 def parse_value(t: str, s: str):
     return float(s) if t.startswith("f") else int(s, 0)
+
+
+def parse_match(t: str, s: str) -> dict:
+    """'100' exact, '10..20' range, '1.5~0.1' value with tolerance, 'changed' etc. compared to last scan."""
+    if s in CMPS:
+        return {"cmp": s}
+    if ".." in s:
+        lo, hi = s.split("..")
+        return {"min": parse_value(t, lo), "max": parse_value(t, hi)}
+    if "~" in s:
+        v, tol = s.split("~")
+        return {"value": parse_value(t, v), "tolerance": float(tol)}
+    return {"value": parse_value(t, s)}
 
 
 class Shell(cmd.Cmd):
@@ -90,24 +106,28 @@ class Shell(cmd.Cmd):
             print(f"{r['start']:>14}-{r['end']:<14} {r['perms']} {r['path']}")
 
     def do_scan(self, arg):
-        "scan <value> [type]  new scan (type: i8 u8 i16 u16 i32 u32 i64 u64 f32 f64, default i32)"
+        """scan <what> [type]  new scan. what: 100 | 10..20 | 1.5~0.1 | ? (unknown value, snapshot)
+                     type: i8 u8 i16 u16 i32 u32 i64 u64 f32 f64, default i32"""
         a = shlex.split(arg)
         t = a[1] if len(a) > 1 else "i32"
         if t not in TYPES:
             raise ValueError(t)
-        print(f"{self.c.call('scan', type=t, value=parse_value(t, a[0]))['count']} matches")
+        params = {} if a[0] == "?" else parse_match(t, a[0])
+        print(f"{self.c.call('scan', type=t, **params)['count']} matches")
         self.scan_type = t
 
     def do_next(self, arg):
-        "next <value>         keep only matches that now equal value"
-        print(f"{self.c.call('next_scan', value=parse_value(self.scan_type, arg.strip()))['count']} matches")
+        """next <what>        narrow the matches. what: 100 | 10..20 | 1.5~0.1 |
+                     changed | unchanged | increased | decreased (vs the last scan)"""
+        print(f"{self.c.call('next_scan', **parse_match(self.scan_type, arg.strip()))['count']} matches")
 
     def do_list(self, arg):
-        "list [limit] [offset]  show matches with live values"
+        "list [limit] [offset]  show matches: live value, value at last scan, * if frozen"
         a = [int(x) for x in arg.split()]
         r = self.c.call("results", limit=a[0] if a else 20, offset=a[1] if len(a) > 1 else 0)
         for row in r["results"]:
-            print(f"{row['address']:>16}  {row['value']}")
+            mark = "*" if row["frozen"] else " "
+            print(f"{row['address']:>16} {mark} {row['value']!s:>20}  (was {row['previous']})")
         print(f"({r['count']} total, {r['type']})")
 
     def do_read(self, arg):
@@ -126,6 +146,25 @@ class Shell(cmd.Cmd):
             raise ValueError(t)
         self.c.call("write", address=a[0], type=t, value=parse_value(t, a[1]))
         print("ok")
+
+    def do_freeze(self, arg):
+        "freeze <address> <value> [type]  keep rewriting a value (type defaults to last scan type)"
+        a = arg.split()
+        t = a[2] if len(a) > 2 else self.scan_type
+        if t not in TYPES:
+            raise ValueError(t)
+        self.c.call("freeze", address=a[0], type=t, value=parse_value(t, a[1]))
+        print("frozen")
+
+    def do_unfreeze(self, arg):
+        "unfreeze <address>   stop freezing"
+        self.c.call("unfreeze", address=arg.strip())
+        print("ok")
+
+    def do_frozen(self, arg):
+        "frozen               list frozen values"
+        for f in self.c.call("frozen")["frozen"]:
+            print(f"{f['address']:>16}  {f['value']} ({f['type']})")
 
     def do_quit(self, arg):
         "quit                 exit"

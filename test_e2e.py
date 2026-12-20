@@ -4,6 +4,7 @@
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 root = Path(__file__).parent
@@ -15,8 +16,8 @@ from remote_cheat.cli import Client, RemoteError  # noqa: E402
 GAME = """
 import ctypes, sys
 ctypes.CDLL(None).prctl(0x59616d61, -1, 0, 0, 0)  # PR_SET_PTRACER_ANY, for yama ptrace_scope=1
-hp = ctypes.c_int32(0)
-print(ctypes.addressof(hp), flush=True)
+hp, speed = ctypes.c_int32(0), ctypes.c_float(1.5)
+print(ctypes.addressof(hp), ctypes.addressof(speed), flush=True)
 for line in sys.stdin:
     cmd, *arg = line.split()
     if cmd == "set": hp.value = int(arg[0])
@@ -26,7 +27,7 @@ for line in sys.stdin:
 
 def main():
     game = subprocess.Popen([sys.executable, "-c", GAME], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    real_addr = int(game.stdout.readline())
+    real_addr, speed_addr = map(int, game.stdout.readline().split())
 
     def game_cmd(line):
         game.stdin.write(line + "\n")
@@ -69,6 +70,64 @@ def main():
             raise AssertionError("out of range accepted")
         except RemoteError as e:
             assert e.code == "bad_request"
+
+        def found(addr):
+            count = c.call("results", limit=0)["count"]
+            for off in range(0, count, 1000):
+                rows = c.call("results", offset=off, limit=1000)["results"]
+                if hex(addr) in [r["address"] for r in rows]:
+                    return True
+            return False
+
+        # unknown initial value, then narrow by how it moved
+        game_cmd("set 1000")
+        snap = c.call("scan", type="i32")["count"]
+        game_cmd("set 2000")
+        count = c.call("next_scan", cmp="increased")["count"]
+        game_cmd("set 1500")
+        count = c.call("next_scan", cmp="decreased")["count"]
+        count = c.call("next_scan", cmp="unchanged")["count"]
+        game_cmd("set 1501")
+        count = c.call("next_scan", cmp="changed")["count"]
+        assert found(real_addr), count
+        print(f"unknown scan: {snap} values -> {count} after increased/decreased/unchanged/changed")
+        row = next(r for r in c.call("results", limit=1000)["results"] if r["address"] == hex(real_addr))
+        assert (row["value"], row["previous"]) == (1501, 1501), row
+
+        # unchanged on a fresh snapshot keeps untouched pages as blocks
+        c.call("scan", type="i32")
+        assert c.call("next_scan", cmp="unchanged")["count"] > 0
+        assert found(real_addr)
+
+        # float tolerance and ranges
+        c.call("scan", type="f32", value=1.5001, tolerance=0.01)
+        assert found(speed_addr)
+        c.call("scan", type="f32", min=1.4, max=1.6)
+        assert found(speed_addr)
+        c.call("next_scan", value=1.5)
+        assert found(speed_addr)
+        c.call("scan", type="i32", min=1400, max=1600)
+        assert found(real_addr)
+        for bad in ({"cmp": "changed"}, {"min": 5, "max": 1}, {"value": 1, "tolerance": -1}):
+            try:
+                c.call("scan", type="i32", **bad)
+                raise AssertionError(f"accepted {bad}")
+            except RemoteError as e:
+                assert e.code == "bad_request"
+
+        # freeze keeps rewriting the value
+        c.call("freeze", address=hex(real_addr), type="i32", value=777)
+        game_cmd("set 5")
+        time.sleep(0.2)
+        assert game_cmd("get") == 777
+        assert c.call("frozen")["frozen"] == [{"address": hex(real_addr), "type": "i32", "value": 777}]
+        c.call("unfreeze", address=hex(real_addr))
+        game_cmd("set 5")
+        time.sleep(0.2)
+        assert game_cmd("get") == 5
+        c.call("freeze", address=hex(real_addr), type="i32", value=1)
+        c.call("detach")  # detaching drops freezes
+        assert c.call("frozen")["frozen"] == []
         c.close()
         print("OK")
     finally:

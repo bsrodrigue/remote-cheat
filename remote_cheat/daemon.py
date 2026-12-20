@@ -5,17 +5,21 @@ import argparse
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import socketserver
 import struct
+import threading
 from array import array
+from itertools import islice
 from pathlib import Path
 
 VERSION = 1
 MAX_LINE = 1 << 20
 CHUNK = 1 << 22  # multiple of 8: aligned values never straddle chunks
 PAGE = 4096  # aligned values never straddle pages either
+FREEZE_EVERY = 0.05  # seconds between rewrites of frozen values
 TYPES = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I",
          "i64": "q", "u64": "Q", "f32": "f", "f64": "d"}
 
@@ -71,6 +75,18 @@ def pack(t: str, value) -> bytes:
 
 def unpack(t: str, data: bytes):
     return struct.unpack("=" + TYPES[t], data)[0]
+
+
+def num(v):
+    """JSON has no NaN/inf: send those as null."""
+    return None if isinstance(v, float) and not math.isfinite(v) else v
+
+
+def mem_available() -> int:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) * 1024
+    return 0
 
 
 # ---------- processes ----------
@@ -142,35 +158,152 @@ class Target:
         if n != len(data):
             raise Error("io_error", f"write {hex(addr)}: short write")
 
-    def scan(self, needle: bytes) -> array:
-        found, align = array("Q"), len(needle)
-        for start, end, _, _ in self.regions():
-            for base in range(start, end, CHUNK):
-                try:
-                    data = os.pread(self.fd, min(CHUNK, end - base), base)
-                except OSError:
-                    break  # region vanished or unreadable: skip it
-                # ponytail: python find loop, slow on very common values (0, 1); numpy/C if it matters
-                i = data.find(needle)
-                while i != -1:
-                    if i % align == 0:
-                        found.append(base + i)
-                    i = data.find(needle, i + 1)
-        return found
+    def pread(self, addr: int, size: int) -> bytes | None:
+        """Like read, but None instead of an error: for scans, where regions may vanish."""
+        try:
+            data = os.pread(self.fd, size, addr)
+        except OSError:
+            return None
+        return data if len(data) == size else None
 
-    def filter(self, addrs: array, needle: bytes) -> array:
-        kept, page_addr, page = array("Q"), -1, b""
-        for a in addrs:  # sorted, so each page is read once
-            p = a & ~(PAGE - 1)
-            if p != page_addr:
-                page_addr = p
-                try:
-                    page = os.pread(self.fd, PAGE, p)
-                except OSError:
-                    page = b""
-            if page[a - p:a - p + len(needle)] == needle:
-                kept.append(a)
-        return kept
+
+# ---------- scans ----------
+
+CMPS = {
+    "changed": lambda old, new: new != old,
+    "unchanged": lambda old, new: new == old,
+    "increased": lambda old, new: new > old,
+    "decreased": lambda old, new: new < old,
+}
+
+
+def build_match(t: str, p: dict, first: bool):
+    """Turn scan params into (cmp, needle, pred).
+
+    cmp: a CMPS key, "unknown" (first scan with no value) or None (value/range).
+    needle: packed bytes for an exact value (fast path), else None.
+    pred(old, new) -> bool: keep this candidate?
+    """
+    if "cmp" in p:
+        c = param(p, "cmp", str)
+        if first or c not in CMPS:
+            raise Error("bad_request", f"cmp must be one of {', '.join(CMPS)}, after a scan")
+        return c, None, CMPS[c]
+    if "min" in p or "max" in p:
+        lo, hi = param(p, "min", (int, float)), param(p, "max", (int, float))
+    elif "value" in p:
+        v, tol = param(p, "value", (int, float)), param(p, "tolerance", (int, float), 0)
+        if tol < 0:
+            raise Error("bad_request", "tolerance must be >= 0")
+        if not tol:
+            needle = pack(t, v)
+            v = unpack(t, needle)  # f32 rounding: compare with what memory would hold
+            return None, needle, lambda old, new: new == v
+        lo, hi = v - tol, v + tol
+    elif first:
+        return "unknown", None, None
+    else:
+        raise Error("bad_request", "give value, min and max, or cmp")
+    if lo > hi:
+        raise Error("bad_request", "min must be <= max")
+    return None, None, lambda old, new: lo <= new <= hi
+
+
+class Results:
+    """Scan candidates, each with the value it had at the last scan.
+
+    blocks: (address, bytes) spans where every aligned value is a candidate. An unknown-value
+            scan is a snapshot of all writable memory, kept this way instead of one entry per address.
+    addrs/vals: single candidates.
+    """
+
+    def __init__(self, t: str):
+        self.t, self.code, self.size = t, TYPES[t], struct.calcsize(TYPES[t])
+        self.blocks: list[tuple[int, bytes]] = []
+        self.addrs, self.vals = array("Q"), array(self.code)
+
+    def __len__(self):
+        return len(self.addrs) + sum(len(d) for _, d in self.blocks) // self.size
+
+    def items(self, skip: int = 0):
+        """(address, previous value) pairs, from the skip-th candidate on."""
+        yield from zip(islice(self.addrs, skip, None), islice(self.vals, skip, None))
+        skip = max(0, skip - len(self.addrs))
+        for base, data in self.blocks:
+            n = len(data) // self.size
+            if skip >= n:  # whole block before the page asked for
+                skip -= n
+                continue
+            for i, v in enumerate(memoryview(data).cast(self.code)[skip:], skip):
+                yield base + i * self.size, v
+            skip = 0
+
+    def match(self, base: int, old: bytes, new: bytes, needle, pred):
+        """Keep the aligned values of new that pass; old holds the previous values at the same addresses."""
+        if needle is not None:  # exact value: bytes.find beats unpacking every value
+            v, i = unpack(self.t, needle), new.find(needle)
+            while i != -1:
+                if i % self.size == 0:
+                    self.addrs.append(base + i)
+                    self.vals.append(v)
+                i = new.find(needle, i + 1)
+            return
+        # ponytail: one python call per value (~10M/s), slow on big snapshots; numpy/C if it matters
+        for i, (o, n) in enumerate(zip(memoryview(old).cast(self.code), memoryview(new).cast(self.code))):
+            if pred(o, n):
+                self.addrs.append(base + i * self.size)
+                self.vals.append(n)
+
+
+def first_scan(target: Target, t: str, p: dict) -> Results:
+    cmp, needle, pred = build_match(t, p, first=True)
+    res, regions = Results(t), target.regions()
+    if cmp == "unknown":
+        total = sum(end - start for start, end, _, _ in regions)
+        if total > mem_available() // 2:
+            raise Error("too_large", f"snapshot of {total >> 20} MiB is over half the free RAM: "
+                                     "search a value or a range instead")
+    for start, end, _, _ in regions:
+        for base in range(start, end, CHUNK):
+            data = target.pread(base, min(CHUNK, end - base))
+            if data is None:
+                break  # region vanished or unreadable: skip it
+            if cmp == "unknown":
+                res.blocks.append((base, data))
+            else:
+                res.match(base, data, data, needle, pred)
+    return res
+
+
+def next_scan(target: Target, prev: Results, p: dict) -> Results:
+    cmp, needle, pred = build_match(prev.t, p, first=False)
+    res = Results(prev.t)
+    for base, old in prev.blocks:
+        new = target.pread(base, len(old))
+        if new is None:
+            continue
+        if cmp is None:
+            res.match(base, new, new, needle, pred)
+        elif new == old:  # nothing in this block moved
+            if cmp == "unchanged":
+                res.blocks.append((base, new))
+        else:  # compare page by page: untouched pages stay blocks, the rest is checked value by value
+            for off in range(0, len(new), PAGE):
+                o, n = old[off:off + PAGE], new[off:off + PAGE]
+                if o != n:
+                    res.match(base + off, o, n, None, pred)
+                elif cmp == "unchanged":
+                    res.blocks.append((base + off, n))
+    page_addr, page = -1, b""
+    for a, old in zip(prev.addrs, prev.vals):  # mostly sorted, so each page is read about once
+        p_addr = a & ~(PAGE - 1)
+        if p_addr != page_addr:
+            page_addr, page = p_addr, target.pread(p_addr, PAGE) or b""
+        raw = page[a - p_addr:a - p_addr + prev.size]
+        if len(raw) == prev.size and pred(old, new := unpack(prev.t, raw)):
+            res.addrs.append(a)
+            res.vals.append(new)
+    return res
 
 
 # ---------- session ----------
@@ -180,20 +313,43 @@ class Session:
         self.token = token
         self.authed = False
         self.target: Target | None = None
-        self.scan_type: str | None = None
-        self.results = array("Q")
+        self.results: Results | None = None
+        self.frozen: dict[int, tuple[str, bytes]] = {}  # address -> (type, bytes to keep writing)
+        self.lock = threading.Lock()  # guards target and frozen against the freezer thread
+        self.stopped = threading.Event()
+        self.freezer: threading.Thread | None = None
+
+    def detach(self):
+        with self.lock:
+            if self.target:
+                self.target.close()
+            self.target = None
+            self.frozen.clear()
+        self.results = None
 
     def close(self):
-        if self.target:
-            self.target.close()
-        self.target = None
-        self.scan_type = None
-        self.results = array("Q")
+        self.stopped.set()
+        self.detach()
+
+    def freeze_loop(self):
+        while not self.stopped.wait(FREEZE_EVERY):
+            with self.lock:
+                for addr, (_, data) in list(self.frozen.items()):
+                    try:
+                        self.target.write(addr, data)
+                    except Error as e:  # unmapped now, or process gone: stop freezing it
+                        log.info("unfreeze %s: %s", hex(addr), e)
+                        del self.frozen[addr]
 
     def attached(self) -> Target:
         if not self.target:
             raise Error("not_attached", "attach to a process first")
         return self.target
+
+    def scanned(self) -> Results:
+        if not self.results:
+            raise Error("no_scan", "run scan first")
+        return self.results
 
     def handle(self, method: str, p: dict) -> dict:
         if method == "hello":
@@ -212,41 +368,35 @@ class Session:
             return {"processes": list_processes(param(p, "filter", str, ""))}
         if method == "attach":
             target = Target(param(p, "pid", int))
-            self.close()
+            self.detach()
             self.target = target
             return {"pid": target.pid, "name": target.name}
         if method == "detach":
-            self.close()
+            self.detach()
             return {}
         if method == "regions":
             return {"regions": [{"start": hex(s), "end": hex(e), "perms": perms, "path": path}
                                 for s, e, perms, path in self.attached().regions()]}
         if method == "scan":
-            t = parse_type(p)
-            needle = pack(t, param(p, "value", (int, float)))
-            self.results = self.attached().scan(needle)
-            self.scan_type = t
+            self.results = first_scan(self.attached(), parse_type(p), p)
             return {"count": len(self.results)}
         if method == "next_scan":
-            if not self.scan_type:
-                raise Error("no_scan", "run scan first")
-            needle = pack(self.scan_type, param(p, "value", (int, float)))
-            self.results = self.attached().filter(self.results, needle)
+            prev = self.scanned()
+            self.results = next_scan(self.attached(), prev, p)
             return {"count": len(self.results)}
         if method == "results":
-            if not self.scan_type:
-                raise Error("no_scan", "run scan first")
+            res, target = self.scanned(), self.attached()
             offset = max(0, param(p, "offset", int, 0))
             limit = min(max(0, param(p, "limit", int, 100)), 1000)
-            t, size, target = self.scan_type, struct.calcsize(TYPES[self.scan_type]), self.attached()
             rows = []
-            for a in self.results[offset:offset + limit]:
+            for a, prev in islice(res.items(offset), limit):
                 try:
-                    value = unpack(t, target.read(a, size))
+                    value = unpack(res.t, target.read(a, res.size))
                 except Error:
                     value = None
-                rows.append({"address": hex(a), "value": value})
-            return {"count": len(self.results), "type": t, "results": rows}
+                rows.append({"address": hex(a), "value": num(value), "previous": num(prev),
+                             "frozen": a in self.frozen})
+            return {"count": len(res), "type": res.t, "results": rows}
         if method == "read":
             size = param(p, "size", int)
             if not 0 < size <= 65536:
@@ -256,6 +406,24 @@ class Session:
             addr, t = parse_address(p), parse_type(p)
             self.attached().write(addr, pack(t, param(p, "value", (int, float))))
             return {}
+        if method == "freeze":
+            addr, t = parse_address(p), parse_type(p)
+            data = pack(t, param(p, "value", (int, float)))
+            self.attached().write(addr, data)  # fail now, not silently in the loop
+            with self.lock:
+                self.frozen[addr] = (t, data)
+            if not self.freezer:
+                self.freezer = threading.Thread(target=self.freeze_loop, daemon=True)
+                self.freezer.start()
+            return {}
+        if method == "unfreeze":
+            with self.lock:
+                self.frozen.pop(parse_address(p), None)
+            return {}
+        if method == "frozen":
+            with self.lock:
+                items = sorted(self.frozen.items())
+            return {"frozen": [{"address": hex(a), "type": t, "value": num(unpack(t, d))} for a, (t, d) in items]}
         raise Error("unknown_method", f"unknown method '{method}'")
 
 
