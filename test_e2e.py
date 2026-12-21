@@ -34,7 +34,7 @@ def main():
         game.stdin.flush()
         return int(game.stdout.readline())
 
-    srv = daemon.Server(("127.0.0.1", 0), "s3cret")
+    srv = daemon.Server(("127.0.0.1", 0), "s3cret", only_pid=game.pid)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_address[1]
     try:
@@ -45,7 +45,13 @@ def main():
             assert e.code == "unauthorized"
 
         c = Client("127.0.0.1", port, "s3cret")
-        assert any(p["pid"] == game.pid for p in c.call("processes", filter="python")["processes"])
+        assert [p["pid"] for p in c.call("processes")["processes"]] == [game.pid]
+        assert "steps" in c.info["features"]
+        try:
+            c.call("attach", pid=game.pid + 1)
+            raise AssertionError("outside PID scope")
+        except RemoteError as e:
+            assert e.code == "permission_denied"
         try:
             c.call("scan", type="i32", value=1)
             raise AssertionError("scan without attach")
@@ -60,6 +66,15 @@ def main():
         rows = c.call("results", limit=1000)["results"]
         assert hex(real_addr) in [r["address"] for r in rows], rows
         print(f"found hp at {hex(real_addr)} among {count} match(es)")
+
+        c.call("watch", address=hex(real_addr), type="i32", name="Health")
+        game_cmd("set 192837452")
+        assert c.call("next_scan", delta=13)["count"] == 0
+        assert c.call("results")["results"] == []
+        assert c.call("undo")["count"] == count
+        assert c.call("next_scan", delta=-13)["count"] >= 1
+        assert hex(real_addr) in [r["address"] for r in c.call("results")["results"]]
+        assert c.call("watches")["watches"][0]["value"] == 192837452
 
         c.call("write", address=hex(real_addr), type="i32", value=9999)
         assert game_cmd("get") == 9999
@@ -100,8 +115,12 @@ def main():
         assert found(real_addr)
 
         # float tolerance and ranges
-        c.call("scan", type="f32", value=1.5001, tolerance=0.01)
+        reply = c.call("scan", type="f32", value=1.5001, tolerance=0.01, incremental=True)
+        while "progress" in reply:
+            assert 0 <= reply["progress"] < 100
+            reply = c.call("scan_step")
         assert found(speed_addr)
+        assert c.call("watches")["watches"][0]["type"] == "i32"
         c.call("scan", type="f32", min=1.4, max=1.6)
         assert found(speed_addr)
         c.call("next_scan", value=1.5)
@@ -128,11 +147,14 @@ def main():
         c.call("freeze", address=hex(real_addr), type="i32", value=1)
         c.call("detach")  # detaching drops freezes
         assert c.call("frozen")["frozen"] == []
+        assert c.call("watches")["watches"] == []
         c.close()
         print("OK")
     finally:
         game.kill()
+        game.wait()
         srv.shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":

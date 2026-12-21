@@ -13,16 +13,18 @@ class DaemonClient(host: String, port: Int, token: String) : Closeable {
     private val socket = Socket()
     private var nextId = 1
 
-    init {
-        socket.connect(InetSocketAddress(host, port), 5000)
-    }
-
-    private val reader = socket.getInputStream().bufferedReader()
-    private val writer = socket.getOutputStream().bufferedWriter()
+    private val reader: java.io.BufferedReader
+    private val writer: java.io.BufferedWriter
+    val info: JSONObject
 
     init {
         try {
-            call("hello", JSONObject().put("token", token).put("version", 1))
+            socket.connect(InetSocketAddress(host, port), 5000)
+            socket.soTimeout = 15000
+            reader = socket.getInputStream().bufferedReader()
+            writer = socket.getOutputStream().bufferedWriter()
+            info = call("hello", JSONObject().put("token", token).put("version", 1))
+            if (!info.has("features")) socket.soTimeout = 0 // legacy scans use one blocking request
         } catch (e: Exception) {
             close()
             throw e

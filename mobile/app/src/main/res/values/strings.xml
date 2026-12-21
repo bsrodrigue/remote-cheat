@@ -1,0 +1,4 @@
+<resources>
+    <string name="transport_hint">Plain TCP. Use USB or a trusted network.</string>
+    <string name="board">HP  %1$s\u2003 Coins  %2$s\u2003 Speed  %3$s</string>
+</resources>

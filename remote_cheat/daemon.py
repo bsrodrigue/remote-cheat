@@ -10,14 +10,17 @@ import os
 import secrets
 import socketserver
 import struct
+import sys
 import threading
+import time
 from array import array
 from itertools import islice
 from pathlib import Path
 
 VERSION = 1
 MAX_LINE = 1 << 20
-CHUNK = 1 << 22  # multiple of 8: aligned values never straddle chunks
+CHUNK = 1 << 18  # bound work between progress and memory checks
+UNDO_LIMIT = 128 << 20
 PAGE = 4096  # aligned values never straddle pages either
 FREEZE_EVERY = 0.05  # seconds between rewrites of frozen values
 TYPES = {"i8": "b", "u8": "B", "i16": "h", "u16": "H", "i32": "i", "u32": "I",
@@ -40,7 +43,7 @@ def param(params: dict, name: str, kind, default=...):
             raise Error("bad_request", f"missing param '{name}'")
         return default
     v = params[name]
-    if isinstance(v, bool) or not isinstance(v, kind):
+    if isinstance(v, bool) or not isinstance(v, kind) or (isinstance(v, float) and not math.isfinite(v)):
         raise Error("bad_request", f"param '{name}' has wrong type")
     return v
 
@@ -51,7 +54,7 @@ def parse_address(params: dict) -> int:
         addr = int(v, 16) if isinstance(v, str) else v
     except ValueError:
         raise Error("bad_request", "address must be a hex string") from None
-    if not 0 <= addr < 1 << 64:
+    if not 0 <= addr < 1 << 63:
         raise Error("bad_request", "address out of range")
     return addr
 
@@ -98,9 +101,11 @@ def read_text(path: Path) -> str:
         return ""
 
 
-def list_processes(filt: str) -> list[dict]:
+def list_processes(filt: str, only_pid: int | None = None) -> list[dict]:
     out = []
-    for d in Path("/proc").iterdir():
+    if only_pid == 0:
+        return out
+    for d in Path("/proc").iterdir() if only_pid is None else [Path(f"/proc/{only_pid}")]:
         if not d.name.isdigit():
             continue
         name, cmdline = read_text(d / "comm"), read_text(d / "cmdline")[:200]
@@ -112,17 +117,15 @@ def list_processes(filt: str) -> list[dict]:
 class Target:
     """An attached process, accessed through /proc/<pid>/mem (needs ptrace-level permission)."""
 
-    def __init__(self, pid: int):
+    def __init__(self, pid: int, read_only: bool = False):
         self.pid = pid
         self.name = read_text(Path(f"/proc/{pid}/comm"))
         try:
-            self.fd = os.open(f"/proc/{pid}/mem", os.O_RDWR)
+            self.fd = os.open(f"/proc/{pid}/mem", os.O_RDONLY if read_only else os.O_RDWR)
         except FileNotFoundError:
             raise Error("no_such_process", f"no process {pid}") from None
         except PermissionError:
-            raise Error("permission_denied",
-                        f"cannot open memory of {pid}: run the daemon as root or as the game's user "
-                        "with kernel.yama.ptrace_scope=0") from None
+            raise Error("permission_denied", f"cannot access {pid}. Check permissions or try Practice.") from None
 
     def close(self):
         os.close(self.fd)
@@ -167,6 +170,50 @@ class Target:
         return data if len(data) == size else None
 
 
+class Practice:
+    """A private, resettable game board. No OS process or real addresses involved."""
+
+    name = "Practice"
+    pid = 0
+
+    def __init__(self):
+        self.data = bytearray(PAGE)
+        struct.pack_into("=iifi", self.data, 64, 100, 25, 1.5, 100)  # last value is a decoy
+
+    def close(self):
+        pass
+
+    def regions(self):
+        return [(0, PAGE, "rw", "practice")]
+
+    def read(self, addr, size):
+        if addr + size > PAGE:
+            raise Error("io_error", "outside practice board")
+        return bytes(self.data[addr:addr + size])
+
+    pread = read
+
+    def write(self, addr, data):
+        if addr + len(data) > PAGE:
+            raise Error("io_error", "outside practice board")
+        self.data[addr:addr + len(data)] = data
+
+    def play(self, action):
+        hp, coins, speed = struct.unpack_from("=iif", self.data, 64)
+        if action == "hit":
+            self.write(64, pack("i32", max(0, hp - 13)))
+        elif action == "heal":
+            self.write(64, pack("i32", min(100, hp + 13)))
+        elif action == "collect":
+            self.write(68, pack("i32", coins + 5))
+        elif action == "boost":
+            self.write(72, pack("f32", 1.5 if speed >= 3 else speed + 0.25))
+        elif action != "status":
+            raise Error("bad_request", "use hit, heal, collect, boost or status")
+        hp, coins, speed = struct.unpack_from("=iif", self.data, 64)
+        return {"health": hp, "coins": coins, "speed": num(speed)}
+
+
 # ---------- scans ----------
 
 CMPS = {
@@ -184,6 +231,17 @@ def build_match(t: str, p: dict, first: bool):
     needle: packed bytes for an exact value (fast path), else None.
     pred(old, new) -> bool: keep this candidate?
     """
+    if sum(k in p for k in ("cmp", "delta", "value", "min")) > 1 or ("min" in p) != ("max" in p):
+        raise Error("bad_request", "give one value, range, delta or comparison")
+    if "tolerance" in p and "value" not in p:
+        raise Error("bad_request", "tolerance needs a value")
+    if "delta" in p:
+        if first:
+            raise Error("bad_request", "delta needs a previous scan")
+        delta = param(p, "delta", (int, float) if t.startswith("f") else int)
+        if delta == 0:
+            return "unchanged", None, CMPS["unchanged"]
+        return "delta", None, lambda old, new: new - old == delta
     if "cmp" in p:
         c = param(p, "cmp", str)
         if first or c not in CMPS:
@@ -220,10 +278,19 @@ class Results:
     def __init__(self, t: str):
         self.t, self.code, self.size = t, TYPES[t], struct.calcsize(TYPES[t])
         self.blocks: list[tuple[int, bytes]] = []
+        self.block_bytes = 0
         self.addrs, self.vals = array("Q"), array(self.code)
 
     def __len__(self):
-        return len(self.addrs) + sum(len(d) for _, d in self.blocks) // self.size
+        return len(self.addrs) + self.block_bytes // self.size
+
+    def block(self, addr: int, data: bytes):
+        self.blocks.append((addr, data))
+        self.block_bytes += len(data)
+
+    def storage(self):
+        return (self.block_bytes + 128 * len(self.blocks) + sys.getsizeof(self.addrs)
+                + sys.getsizeof(self.vals))
 
     def items(self, skip: int = 0):
         """(address, previous value) pairs, from the skip-th candidate on."""
@@ -241,6 +308,9 @@ class Results:
     def match(self, base: int, old: bytes, new: bytes, needle, pred):
         """Keep the aligned values of new that pass; old holds the previous values at the same addresses."""
         if needle is not None:  # exact value: bytes.find beats unpacking every value
+            if new.startswith(needle) and new == needle * (len(new) // self.size):
+                self.block(base, new)
+                return
             v, i = unpack(self.t, needle), new.find(needle)
             while i != -1:
                 if i % self.size == 0:
@@ -255,47 +325,54 @@ class Results:
                 self.vals.append(n)
 
 
-def first_scan(target: Target, t: str, p: dict) -> Results:
-    cmp, needle, pred = build_match(t, p, first=True)
-    res, regions = Results(t), target.regions()
-    if cmp == "unknown":
-        total = sum(end - start for start, end, _, _ in regions)
-        if total > mem_available() // 2:
-            raise Error("too_large", f"snapshot of {total >> 20} MiB is over half the free RAM: "
-                                     "search a value or a range instead")
+def first_scan(target, res: Results, p: dict, budget: int):
+    cmp, needle, pred = build_match(res.t, p, first=True)
+    regions = target.regions()
+    total = sum(end - start for start, end, _, _ in regions)
+    if cmp == "unknown" and total > budget:
+        raise Error("too_large", "snapshot too large. Search a value or range instead")
+    done = 0
     for start, end, _, _ in regions:
         for base in range(start, end, CHUNK):
             data = target.pread(base, min(CHUNK, end - base))
             if data is None:
+                done += end - base
                 break  # region vanished or unreadable: skip it
             if cmp == "unknown":
-                res.blocks.append((base, data))
+                res.block(base, data)
             else:
                 res.match(base, data, data, needle, pred)
-    return res
+            done += len(data)
+            yield done * 100 // total
 
 
-def next_scan(target: Target, prev: Results, p: dict) -> Results:
+def next_scan(target, res: Results, prev: Results, p: dict):
     cmp, needle, pred = build_match(prev.t, p, first=False)
-    res = Results(prev.t)
+    done, total = 0, len(prev)
     for base, old in prev.blocks:
+        done += len(old) // prev.size
         new = target.pread(base, len(old))
         if new is None:
+            yield done * 100 // total
             continue
         if cmp is None:
             res.match(base, new, new, needle, pred)
         elif new == old:  # nothing in this block moved
             if cmp == "unchanged":
-                res.blocks.append((base, new))
+                res.block(base, old)
         else:  # compare page by page: untouched pages stay blocks, the rest is checked value by value
             for off in range(0, len(new), PAGE):
                 o, n = old[off:off + PAGE], new[off:off + PAGE]
                 if o != n:
                     res.match(base + off, o, n, None, pred)
                 elif cmp == "unchanged":
-                    res.blocks.append((base + off, n))
+                    res.block(base + off, n)
+        yield done * 100 // total
     page_addr, page = -1, b""
     for a, old in zip(prev.addrs, prev.vals):  # mostly sorted, so each page is read about once
+        done += 1
+        if done % 8192 == 0:
+            yield done * 100 // total
         p_addr = a & ~(PAGE - 1)
         if p_addr != page_addr:
             page_addr, page = p_addr, target.pread(p_addr, PAGE) or b""
@@ -303,17 +380,22 @@ def next_scan(target: Target, prev: Results, p: dict) -> Results:
         if len(raw) == prev.size and pred(old, new := unpack(prev.t, raw)):
             res.addrs.append(a)
             res.vals.append(new)
-    return res
+    if total:
+        yield 100
 
 
 # ---------- session ----------
 
 class Session:
-    def __init__(self, token: str):
+    def __init__(self, token: str, only_pid=None, read_only=False):
         self.token = token
+        self.only_pid, self.read_only = only_pid, read_only
         self.authed = False
-        self.target: Target | None = None
+        self.target: Target | Practice | None = None
         self.results: Results | None = None
+        self.previous: Results | None = None
+        self.pending = None
+        self.watches: dict[int, tuple[str, str]] = {}
         self.frozen: dict[int, tuple[str, bytes]] = {}  # address -> (type, bytes to keep writing)
         self.lock = threading.Lock()  # guards target and frozen against the freezer thread
         self.stopped = threading.Event()
@@ -325,7 +407,8 @@ class Session:
                 self.target.close()
             self.target = None
             self.frozen.clear()
-        self.results = None
+        self.results = self.previous = self.pending = None
+        self.watches.clear()
 
     def close(self):
         self.stopped.set()
@@ -341,15 +424,47 @@ class Session:
                         log.info("unfreeze %s: %s", hex(addr), e)
                         del self.frozen[addr]
 
-    def attached(self) -> Target:
+    def attached(self) -> Target | Practice:
         if not self.target:
             raise Error("not_attached", "attach to a process first")
         return self.target
 
     def scanned(self) -> Results:
-        if not self.results:
+        if self.results is None:
             raise Error("no_scan", "run scan first")
         return self.results
+
+    def scan(self, p, first):
+        target = self.attached()
+        res = Results(parse_type(p) if first else self.scanned().t)
+        budget = mem_available() // 2
+        steps = first_scan(target, res, p, budget) if first else next_scan(target, res, self.results, p)
+        for progress in steps:
+            if res.storage() > budget:
+                raise Error("too_large", "too many matches. Try a narrower range")
+            yield progress
+        self.previous = None
+        if not first and self.results.storage() <= min(UNDO_LIMIT, budget):
+            self.previous = self.results
+        self.results = res
+
+    def advance(self, incremental):
+        if self.pending is None:
+            raise Error("no_scan", "no scan in progress")
+        job, self.pending = self.pending, None
+        deadline = time.monotonic() + 0.12
+        for progress in job:
+            if incremental and time.monotonic() >= deadline:
+                self.pending = job
+                return {"progress": min(progress, 99)}
+        return {"count": len(self.results), "can_undo": self.previous is not None}
+
+    def row(self, addr, t):
+        try:
+            value = unpack(t, self.attached().read(addr, struct.calcsize(TYPES[t])))
+        except Error:
+            value = None
+        return {"address": hex(addr), "value": num(value), "frozen": addr in self.frozen}
 
     def handle(self, method: str, p: dict) -> dict:
         if method == "hello":
@@ -358,45 +473,86 @@ class Session:
             if p.get("version") != VERSION:
                 raise Error("bad_request", f"unsupported version, server speaks {VERSION}")
             self.authed = True
-            return {"server": "remote-cheat", "version": VERSION}
+            return {"server": "remote-cheat", "version": VERSION, "read_only": self.read_only,
+                    "practice_only": self.only_pid == 0, "features": ["steps", "watch", "practice", "delta"]}
         if not self.authed:
             raise Error("unauthorized", "send hello first")
 
         if method == "ping":
             return {}
+        if method == "scan_step":
+            return self.advance(True)
+        if method == "cancel_scan":
+            self.pending = None
+            return {}
+        if self.pending and method not in ("detach", "unfreeze", "unfreeze_all"):
+            raise Error("busy", "finish or cancel the scan first")
+        if self.read_only and method in ("write", "freeze"):
+            raise Error("permission_denied", "daemon is read-only")
         if method == "processes":
-            return {"processes": list_processes(param(p, "filter", str, ""))}
-        if method == "attach":
-            target = Target(param(p, "pid", int))
+            return {"processes": list_processes(param(p, "filter", str, ""), self.only_pid)}
+        if method in ("attach", "practice"):
+            if method == "practice":
+                target = Practice()
+            else:
+                pid = param(p, "pid", int)
+                if pid <= 0 or (self.only_pid is not None and pid != self.only_pid):
+                    raise Error("permission_denied", "this process is outside the daemon's scope")
+                target = Target(pid, self.read_only)
             self.detach()
             self.target = target
             return {"pid": target.pid, "name": target.name}
+        if method == "play":
+            if not isinstance(self.target, Practice):
+                raise Error("bad_request", "open practice first")
+            with self.lock:
+                board = self.target.play(param(p, "action", str, "status"))
+            goals = {64: ("health", "i32"), 68: ("coins", "i32"), 72: ("speed", "f32")}
+            board["found"] = [name for a, (name, t) in goals.items()
+                              if a in self.watches and self.watches[a][1] == t]
+            return board
         if method == "detach":
             self.detach()
             return {}
         if method == "regions":
             return {"regions": [{"start": hex(s), "end": hex(e), "perms": perms, "path": path}
                                 for s, e, perms, path in self.attached().regions()]}
-        if method == "scan":
-            self.results = first_scan(self.attached(), parse_type(p), p)
-            return {"count": len(self.results)}
-        if method == "next_scan":
-            prev = self.scanned()
-            self.results = next_scan(self.attached(), prev, p)
-            return {"count": len(self.results)}
+        if method in ("scan", "next_scan"):
+            incremental = p.get("incremental", False)
+            if not isinstance(incremental, bool):
+                raise Error("bad_request", "incremental must be boolean")
+            self.pending = self.scan(p, method == "scan")
+            return self.advance(incremental)
+        if method == "undo":
+            if self.previous is None:
+                raise Error("no_scan", "no filter available to undo")
+            self.results, self.previous = self.previous, None
+            return {"count": len(self.results), "can_undo": False}
+        if method == "reset_scan":
+            self.results = self.previous = None
+            return {}
         if method == "results":
-            res, target = self.scanned(), self.attached()
-            offset = max(0, param(p, "offset", int, 0))
+            res = self.scanned()
+            offset = min(len(res), max(0, param(p, "offset", int, 0)))
             limit = min(max(0, param(p, "limit", int, 100)), 1000)
-            rows = []
-            for a, prev in islice(res.items(offset), limit):
-                try:
-                    value = unpack(res.t, target.read(a, res.size))
-                except Error:
-                    value = None
-                rows.append({"address": hex(a), "value": num(value), "previous": num(prev),
-                             "frozen": a in self.frozen})
+            rows = [dict(self.row(a, res.t), previous=num(prev)) for a, prev in islice(res.items(offset), limit)]
             return {"count": len(res), "type": res.t, "results": rows}
+        if method == "watch":
+            addr, t = parse_address(p), parse_type(p)
+            name = param(p, "name", str).strip()
+            if not name.isprintable() or not 1 <= len(name) <= 48:
+                raise Error("bad_request", "name must be 1–48 printable characters")
+            if len(self.watches) >= 100 and addr not in self.watches:
+                raise Error("too_large", "watchlist full (100)")
+            self.attached().read(addr, struct.calcsize(TYPES[t]))
+            self.watches[addr] = (name, t)
+            return {}
+        if method == "unwatch":
+            self.watches.pop(parse_address(p), None)
+            return {}
+        if method == "watches":
+            return {"watches": [dict(self.row(a, t), name=name, type=t)
+                                for a, (name, t) in self.watches.items()]}
         if method == "read":
             size = param(p, "size", int)
             if not 0 < size <= 65536:
@@ -404,21 +560,26 @@ class Session:
             return {"hex": self.attached().read(parse_address(p), size).hex()}
         if method == "write":
             addr, t = parse_address(p), parse_type(p)
+            if addr in self.frozen:
+                raise Error("bad_request", "value is frozen. Update the freeze or unfreeze first")
             self.attached().write(addr, pack(t, param(p, "value", (int, float))))
             return {}
         if method == "freeze":
             addr, t = parse_address(p), parse_type(p)
             data = pack(t, param(p, "value", (int, float)))
-            self.attached().write(addr, data)  # fail now, not silently in the loop
             with self.lock:
+                self.attached().write(addr, data)
                 self.frozen[addr] = (t, data)
             if not self.freezer:
                 self.freezer = threading.Thread(target=self.freeze_loop, daemon=True)
                 self.freezer.start()
             return {}
-        if method == "unfreeze":
+        if method in ("unfreeze", "unfreeze_all"):
             with self.lock:
-                self.frozen.pop(parse_address(p), None)
+                if method == "unfreeze_all":
+                    self.frozen.clear()
+                else:
+                    self.frozen.pop(parse_address(p), None)
             return {}
         if method == "frozen":
             with self.lock:
@@ -438,7 +599,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         peer = "%s:%d" % self.client_address[:2]
         log.info("connect %s", peer)
-        session = Session(self.server.token)
+        session = Session(self.server.token, self.server.only_pid, self.server.read_only)
         try:
             while line := self.rfile.readline(MAX_LINE + 1):
                 if len(line) > MAX_LINE:
@@ -478,22 +639,31 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, addr, token: str):
+    def __init__(self, addr, token: str, only_pid=None, read_only=False):
         super().__init__(addr, Handler)
         self.token = token
+        self.only_pid, self.read_only = only_pid, read_only
 
 
 def main():
     ap = argparse.ArgumentParser(description="remote-cheat daemon")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (0.0.0.0 to allow your phone)")
     ap.add_argument("--port", type=int, default=7777)
+    scope = ap.add_mutually_exclusive_group()
+    scope.add_argument("--pid", type=int, help="limit process listing and attachment to this PID")
+    scope.add_argument("--practice-only", action="store_true", help="disable access to OS processes")
+    ap.add_argument("--read-only", action="store_true", help="disable writes and freezes")
     ap.add_argument("--token", default=os.environ.get("REMOTE_CHEAT_TOKEN"),
                     help="shared secret (default: $REMOTE_CHEAT_TOKEN or a random one)")
     args = ap.parse_args()
+    if args.pid is not None and args.pid <= 0:
+        ap.error("--pid must be positive")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     token = args.token or secrets.token_urlsafe(12)
-    with Server((args.host, args.port), token) as srv:
-        log.info("listening on %s:%d  token: %s", args.host, args.port, token)
+    with Server((args.host, args.port), token, 0 if args.practice_only else args.pid, args.read_only) as srv:
+        log.info("listening on %s:%d", args.host, args.port)
+        if not args.token:
+            print(f"Session token: {token}", flush=True)
         try:
             srv.serve_forever()
         except KeyboardInterrupt:

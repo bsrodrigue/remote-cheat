@@ -4,6 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_legacy"
+        android:dataExtractionRules="@xml/backup_rules"
         android:icon="@drawable/ic_launcher"
         android:label="Remote Cheat"
         android:theme="@style/AppTheme">

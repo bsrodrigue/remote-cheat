@@ -2,3 +2,7 @@
 build/
 app/build/
 local.properties
+.signing/
+*.jks
+*.keystore
+*.p12
